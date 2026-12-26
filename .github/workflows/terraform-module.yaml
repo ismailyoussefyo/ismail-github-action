@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        task: [terraform, tflint, checkov, gitleaks]
+        task: [terraform-fmt, terraform-validate, terraform-test, tflint, checkov, gitleaks]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -44,25 +44,25 @@ jobs:
           [[ "$target" == "$GITHUB_WORKSPACE" || "$target" == "$GITHUB_WORKSPACE/"* ]] || exit 1
           compgen -G "$target/*.tf" > /dev/null
           echo "MODULE_DIR=$target" >> "$GITHUB_ENV"
-      - if: matrix.task == 'terraform'
+      - if: startsWith(matrix.task, 'terraform-')
         uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
         with:
           terraform_version: ${{ inputs.terraform_version }}
           terraform_wrapper: false
       - name: Check formatting
-        if: matrix.task == 'terraform'
+        if: matrix.task == 'terraform-fmt'
         working-directory: ${{ inputs.module_path }}
         run: terraform fmt -check -recursive
       - name: Initialize without backend
-        if: matrix.task == 'terraform'
+        if: matrix.task == 'terraform-validate' || matrix.task == 'terraform-test'
         working-directory: ${{ inputs.module_path }}
         run: terraform init -backend=false -input=false
       - name: Validate configuration
-        if: matrix.task == 'terraform'
+        if: matrix.task == 'terraform-validate'
         working-directory: ${{ inputs.module_path }}
         run: terraform validate
       - name: Run module tests
-        if: matrix.task == 'terraform'
+        if: matrix.task == 'terraform-test'
         working-directory: ${{ inputs.module_path }}
         run: terraform test -no-color
       - name: Lint module with bundled Terraform rules
