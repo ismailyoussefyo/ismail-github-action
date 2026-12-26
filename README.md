@@ -9,3 +9,11 @@ TFLint uses bundled recommended rules. Checkov scans the module with local Terra
 After the first caller run, require the displayed Module quality gate check and independent review in branch protection. Confirm a deliberately failing test blocks merging. Protect workflow files and security exceptions with owner review. The gate alone cannot enforce GitHub branch rules.
 
 Apply Sentinel policies to actual Terraform Enterprise workspace plans. Check existing policy coverage and exceptions before adding policy sets. Start any new alarm destination rule in advisory mode, then enforce it after testing valid, invalid and unknown destinations.
+
+## Shared workspace delivery
+
+Call terraform-workspace.yaml with terraform_version to check dev, staging and prod. The optional environment input limits validation and tests to one root. Formatting, TFLint, Checkov and Gitleaks scan the whole checkout.
+
+Call terraform-promote.yaml with stage set to dev, staging or prod. By default it runs scripts/drill.py in the caller with no secrets. Set fail_stage to exercise the failure path. For live promotion set simulate to false and supply a scoped TFE_READ_TOKEN on a protected push to main with ENABLE_DEPLOYMENTS=true. The caller grants contents read and id-token write. Its deployment environment supplies the apply token, OIDC monitoring role and expected account and SNS topic.
+
+Checkout uses the calling repository and revision. The caller owns scripts/promote.py, scripts/monitor.py, Terraform configuration, stage ordering, merge rules and environment protection. Review these scripts as privileged code. If this shared repository is private, allow the caller under Settings → Actions → General → Access.
