@@ -12,7 +12,7 @@ Apply Sentinel policies to actual Terraform Enterprise workspace plans. Check ex
 
 ## Shared workspace delivery
 
-Call terraform-workspace.yaml with terraform_version for one root and multiple environment test fixtures. CI runs without cloud credentials.
+Call terraform-workspace.yaml with terraform_version to validate and test separate dev, staging and prod roots. CI runs without cloud credentials.
 
 Call terraform-drill.yaml with stage, fail_stage and fail_step (apply or health) to simulate a release without OIDC. Chain the three callers using needs.
 

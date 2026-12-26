@@ -2,6 +2,10 @@ name: Terraform workspace CI
 on:
   workflow_call:
     inputs:
+      environment:
+        description: Optional single root for callers using the original interface
+        type: string
+        default: ''
       terraform_version:
         type: string
         required: true
@@ -24,31 +28,52 @@ jobs:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           persist-credentials: false
-      - name: Validate requested Terraform version and shared root
+      - name: Validate requested Terraform version and roots
         env:
           VERSION: ${{ inputs.terraform_version }}
+          ROOT: ${{ inputs.environment }}
         shell: bash
         run: |
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
-          test -f main.tf
-          test -f providers.tf
+          case "$ROOT" in
+            dev|staging|prod) roots="$ROOT" ;;
+            '') roots="dev staging prod" ;;
+            *) echo "::error::Invalid environment"; exit 1 ;;
+          esac
+          for stage in $roots; do
+            [[ -d "$stage" && ! -L "$stage" ]] || exit 1
+            compgen -G "$stage/*.tf" > /dev/null || exit 1
+          done
+          echo "ROOTS=$roots" >> "$GITHUB_ENV"
       - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
         if: startsWith(matrix.task, 'terraform-')
         with:
           terraform_version: ${{ inputs.terraform_version }}
           terraform_wrapper: false
-      - name: Check formatting in root, tests and module
+      - name: Check formatting in roots, tests and module
         if: matrix.task == 'terraform-fmt'
         run: terraform fmt -check -recursive
-      - name: Initialize shared root without a remote backend
+      - name: Validate or test requested roots
         if: matrix.task == 'terraform-validate' || matrix.task == 'terraform-test'
-        run: terraform init -backend=false -no-color
-      - name: Validate shared root
-        if: matrix.task == 'terraform-validate'
-        run: terraform validate -no-color
-      - name: Test dev, staging and prod with mocked AWS
-        if: matrix.task == 'terraform-test'
-        run: terraform test -no-color
+        env:
+          TASK: ${{ matrix.task }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/providers"
+          export TF_PLUGIN_CACHE_DIR="$RUNNER_TEMP/providers"
+          failed=0
+          for stage in $ROOTS; do
+            echo "::group::$stage"
+            if terraform -chdir="$stage" init -backend=false -no-color &&
+               terraform -chdir="$stage" "${TASK#terraform-}" -no-color; then
+              echo "$stage $TASK passed" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::$stage $TASK failed"
+              failed=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$failed"
       - name: Lint all Terraform roots
         if: matrix.task == 'tflint'
         run: |
