@@ -10,10 +10,12 @@ After the first caller run, require the displayed Module quality gate check and 
 
 Apply Sentinel policies to actual Terraform Enterprise workspace plans. Check existing policy coverage and exceptions before adding policy sets. Start any new alarm destination rule in advisory mode, then enforce it after testing valid, invalid and unknown destinations.
 
-## Shared workspace delivery
+## Branch promotion
 
-Call terraform-workspace.yaml with terraform_version to validate and test separate dev, staging and prod roots. CI runs without cloud credentials.
-
-Call terraform-drill.yaml with stage, fail_stage and fail_step (apply or health) to simulate a release without OIDC. Chain the three callers using needs.
-
-For live promotion, terraform-promote.yaml publishes verified_run only after successful HCP completion and AWS verification. Pass that output as dev_run_id to staging. Pass dev_run_id and staging_run_id to production. The read token must read the three workspaces and policy results. Each protected environment holds only its own apply token. Limit developers to plan access, prevent direct AWS writes, and require independent approval of protected changes. The calling repository provides scripts/promote.py, scripts/drill.py and scripts/monitor.py. Keep older workflows pinned until their callers and scripts are migrated together.
+Call terraform-workspace.yaml with terraform_version for one Terraform root.
+Use terraform-drill.yaml for offline simulation. For live pushes call terraform-promote.yaml
+on dev, staging or main for dev, staging or prod respectively. Pass dev_sha and dev_run_id
+to staging and production. Production also requires staging_sha and staging_run_id.
+Use verified_run only after a successful workflow. The caller supplies scripts/promote.py,
+scripts/monitor.py and scripts/drill.py. Scope TFE_READ_TOKEN to reads and each protected
+environment's TFE_APPLY_TOKEN to its own workspace. Pin older callers until migrated.
