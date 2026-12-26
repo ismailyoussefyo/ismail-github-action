@@ -1,0 +1,27 @@
+name: Simulate workspace promotion
+on:
+  workflow_call:
+    inputs:
+      stage:
+        required: true
+        type: string
+      fail_stage:
+        type: string
+        default: none
+permissions:
+  contents: read
+env:
+  STAGE: ${{ inputs.stage }}
+jobs:
+  drill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Verify simulated alarm
+        env:
+          FAILURE: ${{ inputs.fail_stage }}
+        shell: bash
+        run: python3 scripts/drill.py "$STAGE" "$FAILURE" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"

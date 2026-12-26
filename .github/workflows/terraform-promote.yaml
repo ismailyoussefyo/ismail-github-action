@@ -2,19 +2,12 @@ name: Promote one workspace
 on:
   workflow_call:
     inputs:
-      simulate:
-        description: Run the offline alarm drill without credentials
-        type: boolean
-        default: true
-      fail_stage:
-        type: string
-        default: none
       stage:
         required: true
         type: string
     secrets:
       TFE_READ_TOKEN:
-        required: false
+        required: true
 permissions:
   contents: read
 env:
@@ -22,22 +15,7 @@ env:
   TFE_HOST: app.terraform.io
   TFE_ORG: ${{ vars.TFE_ORG }}
 jobs:
-  drill:
-    if: inputs.simulate
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
-        with:
-          persist-credentials: false
-      - name: Verify simulated alarm
-        env:
-          FAILURE: ${{ inputs.fail_stage }}
-        shell: bash
-        run: python3 scripts/drill.py "$STAGE" "$FAILURE" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
-
   plan:
-    if: inputs.simulate == false
     runs-on: ubuntu-latest
     timeout-minutes: 35
     outputs:

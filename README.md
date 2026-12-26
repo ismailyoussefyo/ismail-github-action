@@ -14,6 +14,8 @@ Apply Sentinel policies to actual Terraform Enterprise workspace plans. Check ex
 
 Call terraform-workspace.yaml with terraform_version to check dev, staging and prod. The optional environment input limits validation and tests to one root. Formatting, TFLint, Checkov and Gitleaks scan the whole checkout.
 
-Call terraform-promote.yaml with stage set to dev, staging or prod. By default it runs scripts/drill.py in the caller with no secrets. Set fail_stage to exercise the failure path. For live promotion set simulate to false and supply a scoped TFE_READ_TOKEN on a protected push to main with ENABLE_DEPLOYMENTS=true. The caller grants contents read and id-token write. Its deployment environment supplies the apply token, OIDC monitoring role and expected account and SNS topic.
+Call terraform-drill.yaml with stage set to dev, staging or prod for a read-only simulation. Set fail_stage to exercise the failure path. This workflow has no deployment job, environment secrets or OIDC permission.
+
+Use terraform-promote.yaml exclusively for live promotion. Supply stage and a scoped TFE_READ_TOKEN on a protected push to main with ENABLE_DEPLOYMENTS=true. Only live callers grant contents read and id-token write. The deployment environment supplies the apply token, OIDC monitoring role and expected account and SNS topic.
 
 Checkout uses the calling repository and revision. The caller owns scripts/promote.py, scripts/monitor.py, Terraform configuration, stage ordering, merge rules and environment protection. Review these scripts as privileged code. If this shared repository is private, allow the caller under Settings → Actions → General → Access.
