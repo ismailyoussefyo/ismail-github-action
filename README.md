@@ -12,10 +12,8 @@ Apply Sentinel policies to actual Terraform Enterprise workspace plans. Check ex
 
 ## Shared workspace delivery
 
-Call terraform-workspace.yaml with terraform_version to check dev, staging and prod. The optional environment input limits validation and tests to one root. Formatting, TFLint, Checkov and Gitleaks scan the whole checkout.
+Call terraform-workspace.yaml with terraform_version for one root and multiple environment test fixtures. CI runs without cloud credentials.
 
-Call terraform-drill.yaml with stage set to dev, staging or prod for a read-only simulation. Set fail_stage to exercise the failure path. This workflow has no deployment job, environment secrets or OIDC permission.
+Call terraform-drill.yaml with stage, fail_stage and fail_step (apply or health) to simulate a release without OIDC. Chain the three callers using needs.
 
-Use terraform-promote.yaml exclusively for live promotion. Supply stage and a scoped TFE_READ_TOKEN on a protected push to main with ENABLE_DEPLOYMENTS=true. Only live callers grant contents read and id-token write. The deployment environment supplies the apply token, OIDC monitoring role and expected account and SNS topic.
-
-Checkout uses the calling repository and revision. The caller owns scripts/promote.py, scripts/monitor.py, Terraform configuration, stage ordering, merge rules and environment protection. Review these scripts as privileged code. If this shared repository is private, allow the caller under Settings → Actions → General → Access.
+For live promotion, terraform-promote.yaml publishes verified_run only after successful HCP completion and AWS verification. Pass that output as dev_run_id to staging. Pass dev_run_id and staging_run_id to production. The read token must read the three workspaces and policy results. Each protected environment holds only its own apply token. Limit developers to plan access, prevent direct AWS writes, and require independent approval of protected changes. The calling repository provides scripts/promote.py, scripts/drill.py and scripts/monitor.py. Keep older workflows pinned until their callers and scripts are migrated together.

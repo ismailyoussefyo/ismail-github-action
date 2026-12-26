@@ -5,6 +5,16 @@ on:
       stage:
         required: true
         type: string
+      dev_run_id:
+        type: string
+        default: ''
+      staging_run_id:
+        type: string
+        default: ''
+    outputs:
+      verified_run:
+        description: HCP run ID after successful apply or no-op and healthy AWS verification
+        value: ${{ jobs.deploy.outputs.verified_run }}
     secrets:
       TFE_READ_TOKEN:
         required: true
@@ -12,6 +22,8 @@ permissions:
   contents: read
 env:
   STAGE: ${{ inputs.stage }}
+  DEV_RUN_ID: ${{ inputs.dev_run_id }}
+  STAGING_RUN_ID: ${{ inputs.staging_run_id }}
   TFE_HOST: app.terraform.io
   TFE_ORG: ${{ vars.TFE_ORG }}
 jobs:
@@ -35,10 +47,12 @@ jobs:
           [[ "$ENABLED" == true && "$PROTECTED" == true ]]
       - id: review
         env:
-          TFE_TOKEN: ${{ secrets.TFE_READ_TOKEN }}
+          TFE_READ_TOKEN: ${{ secrets.TFE_READ_TOKEN }}
         run: python3 scripts/promote.py plan
   deploy:
     needs: plan
+    outputs:
+      verified_run: ${{ steps.verified.outputs.run_id }}
     environment:
       name: ${{ inputs.stage }}
       url: ${{ needs.plan.outputs.url }}
@@ -59,6 +73,7 @@ jobs:
       - name: Confirm approved run and wait for completion
         env:
           TFE_TOKEN: ${{ secrets.TFE_APPLY_TOKEN }}
+          TFE_READ_TOKEN: ${{ secrets.TFE_READ_TOKEN }}
           RUN_ID: ${{ needs.plan.outputs.run_id }}
         run: python3 scripts/promote.py apply
       - name: Verify deployment with read-only OIDC role
@@ -77,3 +92,8 @@ jobs:
             "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" |
             jq -er '.value' > "$AWS_WEB_IDENTITY_TOKEN_FILE"
           python3 scripts/monitor.py
+      - id: verified
+        name: Publish verified run for next stage
+        env:
+          RUN_ID: ${{ needs.plan.outputs.run_id }}
+        run: echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"

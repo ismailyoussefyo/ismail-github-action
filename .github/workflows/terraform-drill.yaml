@@ -5,6 +5,9 @@ on:
       stage:
         required: true
         type: string
+      fail_step:
+        type: string
+        default: apply
       fail_stage:
         type: string
         default: none
@@ -20,8 +23,9 @@ jobs:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           persist-credentials: false
-      - name: Verify simulated alarm
+      - name: Simulate apply and verify alarm
         env:
+          FAIL_STEP: ${{ inputs.fail_step }}
           FAILURE: ${{ inputs.fail_stage }}
         shell: bash
-        run: python3 scripts/drill.py "$STAGE" "$FAILURE" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+        run: python3 scripts/drill.py "$STAGE" "$FAILURE" "$FAIL_STEP" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
