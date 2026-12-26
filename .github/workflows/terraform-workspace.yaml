@@ -1,0 +1,58 @@
+name: Terraform workspace CI
+on:
+  workflow_call:
+    inputs:
+      terraform_version:
+        description: Exact Terraform version
+        type: string
+        required: true
+      environment:
+        description: Root directory (dev, staging or prod)
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Check inputs and require Terraform files
+        shell: bash
+        env:
+          ROOT_DIR: ${{ inputs.environment }}
+          VERSION: ${{ inputs.terraform_version }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          [[ "$ROOT_DIR" =~ ^(dev|staging|prod)$ ]] || exit 1
+          target="$(realpath -e -- "$ROOT_DIR")"
+          [[ "$target" == "$GITHUB_WORKSPACE" || "$target" == "$GITHUB_WORKSPACE/"* ]] || exit 1
+          compgen -G "$target/*.tf" > /dev/null
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+      - name: Check formatting
+        working-directory: ${{ inputs.environment }}
+        run: terraform fmt -check -recursive
+      - name: Initialize without backend
+        working-directory: ${{ inputs.environment }}
+        run: terraform init -backend=false -input=false
+      - name: Validate configuration
+        working-directory: ${{ inputs.environment }}
+        run: terraform validate
+
+      - name: Test the workspace with mocked AWS
+        working-directory: ${{ inputs.environment }}
+        run: terraform test -no-color
+      - name: Scan workspace and local modules
+        env:
+          ROOT_DIR: ${{ inputs.environment }}
+        run: |
+          docker run --rm --network none --cap-drop ALL \
+            -v "$GITHUB_WORKSPACE:/src:ro" -w /tmp --entrypoint checkov \
+            bridgecrew/checkov:3.2.495 -d "/src/$ROOT_DIR" -d /src/modules \
+            --framework terraform --skip-download --compact

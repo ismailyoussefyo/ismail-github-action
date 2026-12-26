@@ -1,0 +1,107 @@
+name: Terraform module CI
+on:
+  workflow_call:
+    inputs:
+      terraform_version:
+        description: Exact Terraform version
+        type: string
+        required: true
+      module_path:
+        description: Relative module directory
+        type: string
+        default: '.'
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: ${{ matrix.task }}
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [terraform, tflint, checkov, gitleaks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+      CHECKPOINT_DISABLE: "1"
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Check inputs and require Terraform files
+        shell: bash
+        env:
+          ROOT_DIR: ${{ inputs.module_path }}
+          VERSION: ${{ inputs.terraform_version }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          [[ "$ROOT_DIR" =~ ^[a-zA-Z0-9_./-]+$ ]] || exit 1
+          [[ "$ROOT_DIR" != /* ]] || exit 1
+          [[ "/$ROOT_DIR/" != */../* ]] || exit 1
+          [[ ! -L "$ROOT_DIR" ]] || exit 1
+          target="$(cd -P -- "$ROOT_DIR" && pwd -P)"
+          [[ "$target" == "$GITHUB_WORKSPACE" || "$target" == "$GITHUB_WORKSPACE/"* ]] || exit 1
+          compgen -G "$target/*.tf" > /dev/null
+          echo "MODULE_DIR=$target" >> "$GITHUB_ENV"
+      - if: matrix.task == 'terraform'
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+      - name: Check formatting
+        if: matrix.task == 'terraform'
+        working-directory: ${{ inputs.module_path }}
+        run: terraform fmt -check -recursive
+      - name: Initialize without backend
+        if: matrix.task == 'terraform'
+        working-directory: ${{ inputs.module_path }}
+        run: terraform init -backend=false -input=false
+      - name: Validate configuration
+        if: matrix.task == 'terraform'
+        working-directory: ${{ inputs.module_path }}
+        run: terraform validate
+      - name: Run module tests
+        if: matrix.task == 'terraform'
+        working-directory: ${{ inputs.module_path }}
+        run: terraform test -no-color
+      - name: Lint module with bundled Terraform rules
+        if: matrix.task == 'tflint'
+        shell: bash
+        run: |
+          printf '%s\n' 'plugin "terraform" {' '  enabled = true' '  preset = "recommended"' '}' > "$RUNNER_TEMP/tflint.hcl"
+          docker run --rm --network none --cap-drop ALL \
+            -v "$MODULE_DIR:/data:ro" -w /data \
+            -v "$RUNNER_TEMP/tflint.hcl:/ci.hcl:ro" \
+            ghcr.io/terraform-linters/tflint:v0.59.1 --config=/ci.hcl --recursive
+      - name: Scan Terraform policies
+        if: matrix.task == 'checkov'
+        shell: bash
+        run: |
+          docker run --rm --network none --cap-drop ALL \
+            -v "$MODULE_DIR:/src:ro" -w /tmp --entrypoint checkov \
+            bridgecrew/checkov:3.2.495 -d /src --framework terraform \
+            --skip-download --compact
+      - name: Scan checked-out repository for exposed secrets
+        if: matrix.task == 'gitleaks'
+        shell: bash
+        run: |
+          docker run --rm --network none --cap-drop ALL \
+            -v "$GITHUB_WORKSPACE:/src:ro" -w /tmp \
+            ghcr.io/gitleaks/gitleaks:v8.28.0 dir /src --redact=100 --no-banner
+
+  quality-gate:
+    name: Module quality gate
+    needs: verify
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 2
+    steps:
+      - name: Require every matrix check to pass
+        env:
+          RESULT: ${{ needs.verify.result }}
+        shell: bash
+        run: |
+          echo "Module checks: $RESULT" >> "$GITHUB_STEP_SUMMARY"
+          [[ "$RESULT" == success ]] || exit 1
