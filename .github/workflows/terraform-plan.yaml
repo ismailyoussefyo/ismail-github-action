@@ -1,0 +1,101 @@
+name: Terraform plan
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: Environment directory to plan
+        type: string
+        required: true
+      previous_environment:
+        description: Environment that must already run this version
+        type: string
+        default: ''
+      terraform_version:
+        type: string
+        required: true
+    secrets:
+      TFE_PLAN_TOKEN:
+        required: true
+permissions:
+  contents: read
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      deployments: read
+      pull-requests: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      DIRECTORY: ${{ inputs.environment }}
+      PREVIOUS: ${{ inputs.previous_environment }}
+      GH_TOKEN: ${{ github.token }}
+      TF_CLOUD_ORGANIZATION: ${{ vars.TFE_ORG }}
+      TF_IN_AUTOMATION: 'true'
+      TF_INPUT: 'false'
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: diff
+        name: Check whether this environment changes
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- "$DIRECTORY"; then
+            echo "$DIRECTORY is unchanged" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify the version in the previous environment
+        if: steps.diff.outputs.changed == 'true' && inputs.previous_environment != ''
+        run: |
+          if ! git cat-file -e "HEAD^1:$DIRECTORY" 2>/dev/null; then
+            echo "New directory, nothing to promote yet"
+            exit 0
+          fi
+          read -r id sha <<< "$(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=$PREVIOUS&ref=main&per_page=1" --jq '.[] | "\(.id) \(.sha)"')"
+          [[ -n "$id" ]] || { echo "::error::Nothing has been deployed to $PREVIOUS yet"; exit 1; }
+          state=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses?per_page=1" --jq '.[0].state')
+          [[ "$state" == success ]] || { echo "::error::The latest $PREVIOUS deployment is '$state', not successful"; exit 1; }
+          git diff --exit-code "$sha:$PREVIOUS" "HEAD:$DIRECTORY" -- . ':!environment.tf' ':!tests' ||
+            { echo "::error::$DIRECTORY differs from the version deployed to $PREVIOUS"; exit 1; }
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        if: steps.diff.outputs.changed == 'true'
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+      - name: terraform init
+        if: steps.diff.outputs.changed == 'true'
+        env:
+          TF_TOKEN_app_terraform_io: ${{ secrets.TFE_PLAN_TOKEN }}
+        run: terraform -chdir="$DIRECTORY" init -no-color
+      # Account IDs are hidden because logs and comments can be public.
+      - id: plan
+        name: terraform plan
+        if: steps.diff.outputs.changed == 'true'
+        env:
+          TF_TOKEN_app_terraform_io: ${{ secrets.TFE_PLAN_TOKEN }}
+        run: terraform -chdir="$DIRECTORY" plan -no-color 2>&1 | sed -E 's/[0-9]{12}/************/g' | tee "$RUNNER_TEMP/plan.txt"
+      - name: Publish the plan summary
+        if: always() && (steps.plan.outcome == 'success' || steps.plan.outcome == 'failure')
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          {
+            echo "### Terraform plan: $DIRECTORY"
+            echo
+            grep -E '^(Plan:|No changes)|Error:' "$RUNNER_TEMP/plan.txt" || true
+            echo
+            echo '<details><summary>Full plan</summary>'
+            echo
+            echo '~~~~text'
+            tail -c 60000 "$RUNNER_TEMP/plan.txt"
+            echo '~~~~'
+            echo '</details>'
+          } > "$RUNNER_TEMP/summary.md"
+          cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/summary.md"
