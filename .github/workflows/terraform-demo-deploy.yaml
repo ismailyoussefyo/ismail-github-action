@@ -1,0 +1,199 @@
+name: Terraform demo deploy
+# Deploys to LocalStack, a simulated AWS inside the runner. It needs no AWS
+# account and is discarded when the job ends.
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: Environment directory and GitHub environment to deploy
+        type: string
+        required: true
+      previous_environment:
+        description: Environment that must already run this version
+        type: string
+        default: ''
+      terraform_version:
+        type: string
+        required: true
+permissions:
+  contents: read
+env:
+  DIRECTORY: ${{ inputs.environment }}
+  FUNCTION: ismail-${{ inputs.environment }}
+  AWS_ENDPOINT_URL: http://localhost:4566
+  AWS_REGION: us-east-1
+  AWS_ACCESS_KEY_ID: test
+  AWS_SECRET_ACCESS_KEY: test
+  TF_IN_AUTOMATION: 'true'
+  TF_INPUT: 'false'
+  TF_VAR_environment: ${{ inputs.environment }}
+  TF_VAR_account_id: '000000000000'
+  TF_VAR_topic_arn: arn:aws:sns:us-east-1:000000000000:ismail-${{ inputs.environment }}-alerts
+defaults:
+  run:
+    shell: bash
+jobs:
+  plan:
+    name: Fresh plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      deployments: read
+    services:
+      localstack:
+        # Last release that runs without a LocalStack account.
+        image: localstack/localstack:4.14.0
+        ports: ['4566:4566']
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the version in the previous environment
+        if: inputs.previous_environment != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS: ${{ inputs.previous_environment }}
+        run: |
+          read -r id sha <<< "$(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=$PREVIOUS&ref=main&per_page=1" --jq '.[] | "\(.id) \(.sha)"')"
+          [[ -n "$id" ]] || { echo "::error::Nothing has been deployed to $PREVIOUS yet"; exit 1; }
+          state=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses?per_page=1" --jq '.[0].state')
+          [[ "$state" == success ]] || { echo "::error::The latest $PREVIOUS deployment is '$state', not successful"; exit 1; }
+          git diff --exit-code "$sha:$PREVIOUS" "HEAD:$DIRECTORY" -- . ':!environment.tf' ':!tests' ||
+            { echo "::error::$DIRECTORY differs from the version deployed to $PREVIOUS"; exit 1; }
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+      - name: terraform init
+        run: |
+          # Keep the demo state in the runner instead of HCP Terraform.
+          echo 'terraform { backend "local" {} }' > "$DIRECTORY/demo_override.tf"
+          terraform -chdir="$DIRECTORY" init -no-color
+      - name: terraform plan
+        run: |
+          echo "### Fresh plan: $DIRECTORY" >> "$GITHUB_STEP_SUMMARY"
+          echo '~~~~text' >> "$GITHUB_STEP_SUMMARY"
+          terraform -chdir="$DIRECTORY" plan -out=tfplan -no-color | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '~~~~' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tfplan-${{ inputs.environment }}
+          path: ${{ inputs.environment }}/tfplan
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    name: Apply, test and monitor
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    # Required reviewers on the GitHub environment pause the job here.
+    environment: ${{ inputs.environment }}
+    services:
+      localstack:
+        image: localstack/localstack:4.14.0
+        ports: ['4566:4566']
+        # LocalStack runs each Lambda function in its own container.
+        volumes: ['/var/run/docker.sock:/var/run/docker.sock']
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tfplan-${{ inputs.environment }}
+          path: ${{ inputs.environment }}
+      - name: Create the sample function and alert inbox
+        working-directory: ${{ runner.temp }}
+        run: |
+          cat > handler.py <<'EOF'
+          def handler(event, context):
+              if event.get("fail"):
+                  raise RuntimeError("Simulated failure")
+              return {"status": "ok"}
+          EOF
+          zip -q app.zip handler.py
+          aws lambda create-function --function-name "$FUNCTION" --runtime python3.13 \
+            --handler handler.handler --role arn:aws:iam::000000000000:role/demo \
+            --zip-file fileb://app.zip --query FunctionArn --output text
+          aws lambda wait function-active-v2 --function-name "$FUNCTION"
+          aws sns create-topic --name "$FUNCTION-alerts" --output text
+          queue=$(aws sqs create-queue --queue-name "$FUNCTION-inbox" --query QueueUrl --output text)
+          aws sns subscribe --topic-arn "$TF_VAR_topic_arn" --protocol sqs --output text \
+            --notification-endpoint "arn:aws:sqs:us-east-1:000000000000:$FUNCTION-inbox"
+          echo "QUEUE=$queue" >> "$GITHUB_ENV"
+      - name: terraform apply
+        run: |
+          echo 'terraform { backend "local" {} }' > "$DIRECTORY/demo_override.tf"
+          terraform -chdir="$DIRECTORY" init -no-color
+          terraform -chdir="$DIRECTORY" apply -no-color tfplan
+      - id: drift
+        name: 'Test: deployed resources match the code'
+        run: terraform -chdir="$DIRECTORY" plan -detailed-exitcode -no-color
+      - id: smoke
+        name: 'Test: the function answers'
+        run: |
+          error=$(aws lambda invoke --function-name "$FUNCTION" --cli-binary-format raw-in-base64-out \
+            --payload '{}' "$RUNNER_TEMP/response.json" --query FunctionError --output text)
+          cat "$RUNNER_TEMP/response.json"
+          [[ "$error" == None ]]
+          jq -e '.status == "ok"' "$RUNNER_TEMP/response.json"
+      - id: health
+        name: 'Health check: the alarm is OK'
+        run: |
+          for _ in {1..24}; do
+            state=$(aws cloudwatch describe-alarms --alarm-names "$FUNCTION-errors" --query 'MetricAlarms[0].StateValue' --output text)
+            echo "$(date -u +%T) $state"
+            [[ "$state" == OK ]] && exit 0
+            sleep 5
+          done
+          echo "::error::$FUNCTION-errors did not reach OK"
+          exit 1
+      - id: alarm
+        name: 'Monitoring: a real failure raises the alarm'
+        run: |
+          error=$(aws lambda invoke --function-name "$FUNCTION" --cli-binary-format raw-in-base64-out \
+            --payload '{"fail": true}' "$RUNNER_TEMP/response.json" --query FunctionError --output text)
+          cat "$RUNNER_TEMP/response.json"
+          [[ "$error" != None ]]
+          # The alarm is evaluated every five minutes.
+          for _ in {1..44}; do
+            state=$(aws cloudwatch describe-alarms --alarm-names "$FUNCTION-errors" --query 'MetricAlarms[0].StateValue' --output text)
+            echo "$(date -u +%T) $state"
+            [[ "$state" == ALARM ]] && exit 0
+            sleep 15
+          done
+          echo "::error::$FUNCTION-errors did not reach ALARM"
+          exit 1
+      - id: notify
+        name: 'Monitoring: the alert is delivered'
+        run: |
+          for _ in {1..12}; do
+            aws sqs receive-message --queue-url "$QUEUE" --max-number-of-messages 10 --wait-time-seconds 5 --output json > "$RUNNER_TEMP/messages.json"
+            alert=$(jq -r '.Messages[]?.Body | fromjson | .Message | fromjson | select(.NewStateValue == "ALARM") | "\(.AlarmName): \(.NewStateReason)"' "$RUNNER_TEMP/messages.json")
+            [[ -n "$alert" ]] && { echo "$alert"; exit 0; }
+          done
+          echo "::error::No ALARM notification arrived"
+          exit 1
+      - name: Publish the results
+        if: always()
+        run: |
+          {
+            echo "### Deployment results: $DIRECTORY"
+            echo
+            echo '| Check | Result |'
+            echo '|---|---|'
+            echo '| Deployed resources match the code | ${{ steps.drift.outcome }} |'
+            echo '| The function answers | ${{ steps.smoke.outcome }} |'
+            echo '| The alarm is OK after deployment | ${{ steps.health.outcome }} |'
+            echo '| A real failure raises the alarm | ${{ steps.alarm.outcome }} |'
+            echo '| The alert is delivered | ${{ steps.notify.outcome }} |'
+            echo
+            echo 'Deployed to LocalStack, a simulated AWS inside this runner.'
+          } >> "$GITHUB_STEP_SUMMARY"
