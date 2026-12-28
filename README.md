@@ -10,12 +10,16 @@ After the first caller run, require the displayed Module quality gate check and 
 
 Apply Sentinel policies to actual Terraform Enterprise workspace plans. Check existing policy coverage and exceptions before adding policy sets. Start any new alarm destination rule in advisory mode, then enforce it after testing valid, invalid and unknown destinations.
 
-## Branch promotion
+## Trunk-based environments
 
-Call terraform-workspace.yaml with terraform_version for one Terraform root.
-Use terraform-drill.yaml for offline simulation. For live pushes call terraform-promote.yaml
-on dev, staging or main for dev, staging or prod respectively. Pass dev_sha and dev_run_id
-to staging and production. Production also requires staging_sha and staging_run_id.
-Use verified_run only after a successful workflow. The caller supplies scripts/promote.py,
-scripts/monitor.py and scripts/drill.py. Scope TFE_READ_TOKEN to reads and each protected
-environment's TFE_APPLY_TOKEN to its own workspace. Pin older callers until migrated.
+For a repository with dev, staging and prod directories on main. The caller needs no scripts.
+
+- terraform-workspace.yaml formats, validates, tests and scans all three directories.
+- terraform-plan.yaml runs on pull requests. It plans an environment if its directory changed and posts the plan as a comment.
+- terraform-deploy.yaml runs on main. It saves a fresh plan, waits for the GitHub environment's reviewers, applies that plan, then checks the Lambda and its errors alarm.
+
+Set previous_environment to require the version most recently deployed there. Workspaces must use the HCP CLI-driven workflow. The caller provides the TFE_ORG variable, the TFE_PLAN_TOKEN repository secret and, per environment, the TFE_APPLY_TOKEN secret and the MONITOR_ROLE_ARN and ACCOUNT_ID variables.
+
+## Branch promotion (previous design)
+
+terraform-promote.yaml and terraform-drill.yaml need scripts in the calling repository and one branch per environment. Keep existing callers pinned to dd3c5866a82f495338447bc16c2c30240971675f.

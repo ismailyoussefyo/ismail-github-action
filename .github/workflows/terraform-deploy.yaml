@@ -1,0 +1,142 @@
+name: Terraform deploy
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: Environment directory and GitHub environment to deploy
+        type: string
+        required: true
+      previous_environment:
+        description: Environment that must already run this version
+        type: string
+        default: ''
+      terraform_version:
+        type: string
+        required: true
+      function_name:
+        description: Lambda function whose state and errors alarm are checked
+        type: string
+        required: true
+      aws_region:
+        type: string
+        default: us-east-1
+    secrets:
+      TFE_PLAN_TOKEN:
+        required: true
+      # Store this secret on each GitHub environment.
+      TFE_APPLY_TOKEN:
+        required: true
+permissions:
+  contents: read
+env:
+  DIRECTORY: ${{ inputs.environment }}
+  TF_CLOUD_ORGANIZATION: ${{ vars.TFE_ORG }}
+  TF_IN_AUTOMATION: 'true'
+  TF_INPUT: 'false'
+jobs:
+  plan:
+    name: Fresh plan
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      deployments: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the version in the previous environment
+        if: inputs.previous_environment != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS: ${{ inputs.previous_environment }}
+        run: |
+          read -r id sha <<< "$(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=$PREVIOUS&ref=main&per_page=1" --jq '.[] | "\(.id) \(.sha)"')"
+          [[ -n "$id" ]] || { echo "::error::Nothing has been deployed to $PREVIOUS yet"; exit 1; }
+          state=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses?per_page=1" --jq '.[0].state')
+          [[ "$state" == success ]] || { echo "::error::The latest $PREVIOUS deployment is '$state', not successful"; exit 1; }
+          git diff --exit-code "$sha:$PREVIOUS" "HEAD:$DIRECTORY" -- . ':!environment.tf' ':!tests' ||
+            { echo "::error::$DIRECTORY differs from the version deployed to $PREVIOUS"; exit 1; }
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+      - name: terraform init
+        env:
+          TF_TOKEN_app_terraform_io: ${{ secrets.TFE_PLAN_TOKEN }}
+        run: terraform -chdir="$DIRECTORY" init -no-color
+      # Account IDs are hidden because logs and summaries can be public.
+      - name: terraform plan
+        env:
+          TF_TOKEN_app_terraform_io: ${{ secrets.TFE_PLAN_TOKEN }}
+        run: |
+          echo "### Fresh plan: $DIRECTORY" >> "$GITHUB_STEP_SUMMARY"
+          echo '~~~~text' >> "$GITHUB_STEP_SUMMARY"
+          terraform -chdir="$DIRECTORY" plan -out=tfplan -no-color 2>&1 |
+            sed -E 's/[0-9]{12}/************/g' | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '~~~~' >> "$GITHUB_STEP_SUMMARY"
+      # With HCP Terraform this file only references the remote saved plan.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tfplan-${{ inputs.environment }}
+          path: ${{ inputs.environment }}/tfplan
+          if-no-files-found: error
+
+  deploy:
+    name: Apply and verify
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Required reviewers on the GitHub environment pause the job here.
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tfplan-${{ inputs.environment }}
+          path: ${{ inputs.environment }}
+      - name: terraform init
+        env:
+          TF_TOKEN_app_terraform_io: ${{ secrets.TFE_APPLY_TOKEN }}
+        run: terraform -chdir="$DIRECTORY" init -no-color
+      - name: terraform apply
+        env:
+          TF_TOKEN_app_terraform_io: ${{ secrets.TFE_APPLY_TOKEN }}
+        run: terraform -chdir="$DIRECTORY" apply -no-color tfplan 2>&1 | sed -E 's/[0-9]{12}/************/g'
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: ${{ inputs.aws_region }}
+          role-to-assume: ${{ vars.MONITOR_ROLE_ARN }}
+          allowed-account-ids: ${{ vars.ACCOUNT_ID }}
+          mask-aws-account-id: true
+      - name: Post-deployment tests and health checks
+        env:
+          FUNCTION: ${{ inputs.function_name }}
+        run: |
+          aws lambda wait function-active-v2 --function-name "$FUNCTION"
+          aws cloudwatch wait alarm-exists --alarm-names "$FUNCTION-errors"
+          for _ in {1..24}; do
+            state=$(aws cloudwatch describe-alarms --alarm-names "$FUNCTION-errors" --query 'MetricAlarms[0].StateValue' --output text)
+            echo "Alarm state: $state"
+            [[ "$state" == OK ]] && exit 0
+            sleep 15
+          done
+          echo "::error::$FUNCTION-errors did not reach OK"
+          exit 1
