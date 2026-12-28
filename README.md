@@ -16,9 +16,11 @@ For a repository with dev, staging and prod directories on main. The caller need
 
 - terraform-workspace.yaml formats, validates, tests and scans all three directories.
 - terraform-plan.yaml runs on pull requests. It plans an environment if its directory changed and posts the plan as a comment.
-- terraform-deploy.yaml runs on main. It saves a fresh plan, waits for the GitHub environment's reviewers, applies that plan, then checks the Lambda and its errors alarm.
+- terraform-deploy.yaml deploys one environment. With action plan it saves a plan. With action apply it deploys that saved plan, then tests the function, checks the alarm, and causes a real failure to prove the alarm fires and the alert arrives. It refuses to apply if the environment changed after the plan.
 
-Set previous_environment to require the version most recently deployed there. Workspaces must use the HCP CLI-driven workflow. The caller provides the TFE_ORG variable, the TFE_PLAN_TOKEN repository secret and, per environment, the TFE_APPLY_TOKEN secret and the MONITOR_ROLE_ARN and ACCOUNT_ID variables.
+terraform-deploy.yaml runs against LocalStack, a simulated AWS inside the runner, so it needs no AWS account or secrets. The caller grants contents: read and actions: read. The version for real AWS and HCP Terraform is at e7252ded67310482c9e3986a7616071005cee0df.
+
+terraform-plan.yaml needs workspaces that use the HCP CLI-driven workflow, the TFE_ORG variable and the TFE_PLAN_TOKEN secret. Skip it when HCP Terraform is connected to the repository, because HCP then plans pull requests itself.
 
 ## Branch promotion (previous design)
 
